@@ -652,11 +652,17 @@ export async function handleRequest(req, res) {
   const u = new URL(req.url || '/', `http://localhost:${PORT}`);
   const p = u.pathname;
 
-  // Public Health Check (for free UptimeRobot / Cron-job.org 24/7 ping!)
-  if (req.method === 'GET' && p === '/health') {
+  // Public Health Check (for free UptimeRobot / Cron-job.org 24/7 ping — supports both GET & HEAD!)
+  if ((req.method === 'GET' || req.method === 'HEAD') && p === '/health') {
+    if (!WA.sock && !WA.connecting && !WA.reconnectTimer) startWhatsApp();
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { ...corsHeaders(req), 'Content-Type': 'application/json; charset=utf-8' });
+      res.end();
+      return;
+    }
     return sendJson(req, res, {
       ok: true,
-      v: '13.5',
+      v: '13.6',
       connected: WA.connected,
       phone: WA.phone ? maskPhone(WA.phone) : '',
       hasQr: !WA.connected && !!WA.qrDataUrl,
@@ -668,14 +674,19 @@ export async function handleRequest(req, res) {
     });
   }
 
-  // Friendly Status Landing Page
-  if (req.method === 'GET' && p === '/') {
+  // Friendly Status Landing Page (supports both GET & HEAD!)
+  if ((req.method === 'GET' || req.method === 'HEAD') && p === '/') {
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { ...corsHeaders(req), 'Content-Type': 'text/html; charset=utf-8' });
+      res.end();
+      return;
+    }
     const html = `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bio WhatsApp Server</title>
     <style>body{font-family:system-ui,Tahoma,sans-serif;background:#f8fafc;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}
     .card{background:#fff;border:1px solid #e2e8f0;border-radius:20px;padding:24px;max-width:440px;width:100%;text-align:center;box-shadow:0 12px 32px rgba(15,23,42,.08)}
     .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:${WA.connected ? '#16a34a' : '#d97706'};margin-inline-end:6px}
     h1{margin:0 0 8px;color:#b40024;font-size:21px}p{color:#475569;font-size:14px;line-height:1.7}code{background:#f1f5f9;padding:2px 7px;border-radius:6px}</style></head>
-    <body><div class="card"><h1>🧬 سيرفر واتساب المنصة (v12.9)</h1>
+    <body><div class="card"><h1>🧬 سيرفر واتساب المنصة (v13.6)</h1>
     <p><span class="dot"></span><b>${WA.connected ? `متصل بواتساب (${maskPhone(WA.phone)})` : 'في انتظار ربط QR من لوحة تحكم المنصة'}</b></p>
     <p>الطابور الحالي: <b>${WA.queue.length}</b> رسالة · المرسل اليوم: <b>${WA.sentToday}</b></p>
     <p>لربط رقم الواتساب أو إرسال الرسائل، افتح <b>🎛️ تحكم المنصة</b> في <a href="${SITE_URL}">${SITE_URL}</a> والصق رابط السيرفر ده.</p></div></body></html>`;
@@ -870,5 +881,12 @@ if (process.env.WA_TEST_MODE !== '1') {
   srv.listen(PORT, '0.0.0.0', () => {
     console.log(`BIO_WA_SERVER_LISTENING=:${PORT} sbAdmin=${!!SB_SRV}`);
     startWhatsApp();
+    // Watchdog: ensure WhatsApp socket recovers automatically if idle/disconnected
+    setInterval(() => {
+      if (!WA.connected && !WA.connecting && !WA.reconnectTimer && !WA.qrDataUrl) {
+        console.warn('WA_WATCHDOG_RESTART');
+        startWhatsApp();
+      }
+    }, 120000);
   });
 }
