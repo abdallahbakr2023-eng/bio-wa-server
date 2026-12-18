@@ -13,14 +13,10 @@ import path from 'node:path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import makeWASocket, {
-  Browsers,
   DisconnectReason,
   BufferJSON,
   initAuthCreds,
   fetchLatestBaileysVersion,
-  fetchLatestWaWebVersion,
-  makeCacheableSignalKeyStore,
-  proto,
   useMultiFileAuthState
 } from '@whiskeysockets/baileys';
 
@@ -169,45 +165,44 @@ async function verifyCallerJwt(req) {
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
 
-/* ---------- Persistent Supabase Auth State for Baileys ---------- */
+/* ---------- Persistent Supabase Auth State for Baileys (Paginated & Crash-Safe v13.7) ---------- */
 async function useSupabaseAuthState() {
   if (!SB_SRV) {
     const dir = path.join(process.cwd(), 'wa-session');
     fs.mkdirSync(dir, { recursive: true });
-    const multi = await useMultiFileAuthState(dir);
-    return {
-      ...multi,
-      flushPending: async () => {},
-      clearAll: async () => {
-        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
-      }
-    };
+    return useMultiFileAuthState(dir);
   }
 
   const mem = new Map();
-  const pendingOps = new Set();
-  const trackOp = (p) => {
-    pendingOps.add(p);
-    p.finally(() => pendingOps.delete(p));
-    return p;
-  };
 
-  let creds;
-  try {
-    const rows = await sbAdmin('/rest/v1/wa_auth?select=key,value');
-    if (Array.isArray(rows)) {
-      for (const row of rows) {
-        const revived = JSON.parse(JSON.stringify(row.value), BufferJSON.reviver);
-        mem.set(row.key, revived);
-      }
-    }
-  } catch (e) {
-    logger.warn({ err: e.message }, 'wa_auth initial load warning (did you run upgrade-12.9.sql?)');
+  // 1) Load `creds` EXPLICITLY by primary key first (never lost past Supabase's 1000-row cap!).
+  //    If Supabase has a transient network hiccup, THROW so startWhatsApp retries in 6s
+  //    instead of silently resetting to initAuthCreds() and wiping the logged-in session!
+  const credsRows = await sbAdmin('/rest/v1/wa_auth?key=eq.creds&select=key,value');
+  if (Array.isArray(credsRows) && credsRows[0]?.value) {
+    mem.set('creds', JSON.parse(JSON.stringify(credsRows[0].value), BufferJSON.reviver));
   }
 
-  creds = mem.get('creds') || initAuthCreds();
+  // 2) Paginate ALL remaining wa_auth keys (0-999, 1000-1999, ...) so session/pre-key rows never truncate
+  const PAGE = 1000;
+  for (let offset = 0; offset < 20000; offset += PAGE) {
+    const rows = await sbAdmin(`/rest/v1/wa_auth?key=neq.creds&select=key,value&order=key.asc`, {
+      headers: { Range: `${offset}-${offset + PAGE - 1}` }
+    });
+    if (!Array.isArray(rows) || !rows.length) break;
+    for (const row of rows) {
+      try {
+        mem.set(row.key, JSON.parse(JSON.stringify(row.value), BufferJSON.reviver));
+      } catch { }
+    }
+    if (rows.length < PAGE) break;
+  }
 
-  const persistRow = (key, val) => trackOp((async () => {
+  const creds = mem.get('creds') || initAuthCreds();
+  const hadSavedCreds = mem.has('creds');
+  console.log(`WA_AUTH_LOADED rows=${mem.size} hadSavedCreds=${hadSavedCreds}`);
+
+  const persistRow = async (key, val) => {
     try {
       const serialized = JSON.parse(JSON.stringify(val, BufferJSON.replacer));
       await sbAdmin('/rest/v1/wa_auth?on_conflict=key', {
@@ -218,17 +213,18 @@ async function useSupabaseAuthState() {
     } catch (e) {
       logger.warn({ key, err: e.message }, 'wa_auth upsert failed');
     }
-  })());
+  };
 
-  const deleteRow = (key) => trackOp((async () => {
+  const deleteRow = async (key) => {
     try {
       await sbAdmin(`/rest/v1/wa_auth?key=eq.${encodeURIComponent(key)}`, { method: 'DELETE' });
     } catch (e) {
       logger.warn({ key, err: e.message }, 'wa_auth delete failed');
     }
-  })());
+  };
 
   return {
+    hadSavedCreds,
     state: {
       creds,
       keys: {
@@ -236,11 +232,7 @@ async function useSupabaseAuthState() {
           const data = {};
           for (const id of ids) {
             const k = `${type}-${id}`;
-            let value = mem.get(k);
-            if (type === 'app-state-sync-key' && value && proto?.Message?.AppStateSyncKeyData?.fromObject) {
-              value = proto.Message.AppStateSyncKeyData.fromObject(value);
-            }
-            if (value !== undefined) data[id] = value;
+            if (mem.has(k)) data[id] = mem.get(k);
           }
           return data;
         },
@@ -267,11 +259,7 @@ async function useSupabaseAuthState() {
       mem.set('creds', creds);
       await persistRow('creds', creds);
     },
-    flushPending: async () => {
-      if (pendingOps.size) await Promise.allSettled([...pendingOps]);
-    },
     clearAll: async () => {
-      if (pendingOps.size) await Promise.allSettled([...pendingOps]);
       mem.clear();
       try {
         await sbAdmin('/rest/v1/wa_auth?key=neq.__none__', { method: 'DELETE' });
@@ -283,13 +271,13 @@ async function useSupabaseAuthState() {
 /* ---------- WhatsApp Connection Manager + Anti-Ban Queue ---------- */
 const WA = {
   sock: null,
+  auth: null,
+  gen: 0,
   connected: false,
   connecting: false,
   phone: '',
   qrRaw: '',
   qrDataUrl: '',
-  pairingCode: '',
-  waVersion: '',
   lastErr: '',
   sentToday: 0,
   sentDay: new Date().toISOString().slice(0, 10),
@@ -297,12 +285,10 @@ const WA = {
   draining: false,
   batchCount: 0,
   clearAuth: null,
-  flushAuth: null,
-  connGen: 0,
-  reconnectTimer: null,
-  retryCount: 0,
-  cachedVersion: null,
-  cachedVersionAt: 0
+  connectStartedAt: 0,
+  lastOpenAt: 0,
+  reconnects: 0,
+  bootAt: Date.now()
 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -314,114 +300,85 @@ function bumpSentToday() {
   WA.sentToday++;
 }
 
-async function resolveWaVersion() {
-  const now = Date.now();
-  if (WA.cachedVersion && now - WA.cachedVersionAt < 30 * 60 * 1000) {
-    return WA.cachedVersion;
-  }
-  try {
-    const v = await fetchLatestWaWebVersion({});
-    if (v?.version?.length === 3) {
-      WA.cachedVersion = v.version;
-      WA.cachedVersionAt = now;
-      WA.waVersion = v.version.join('.');
-      return v.version;
-    }
-  } catch { }
-  try {
-    const v = await fetchLatestBaileysVersion();
-    if (v?.version?.length === 3) {
-      WA.cachedVersion = v.version;
-      WA.cachedVersionAt = now;
-      WA.waVersion = v.version.join('.');
-      return v.version;
-    }
-  } catch { }
-  return undefined;
-}
-
-function scheduleReconnect(delayMs) {
-  if (WA.reconnectTimer) { clearTimeout(WA.reconnectTimer); WA.reconnectTimer = null; }
-  WA.reconnectTimer = setTimeout(() => {
-    WA.reconnectTimer = null;
+let _reconnectTimer = null;
+function scheduleReconnect(delayMs = 4500) {
+  if (_reconnectTimer) clearTimeout(_reconnectTimer);
+  _reconnectTimer = setTimeout(() => {
+    _reconnectTimer = null;
     startWhatsApp();
   }, delayMs);
 }
 
-function closeCurrentSocket() {
-  if (WA.reconnectTimer) { clearTimeout(WA.reconnectTimer); WA.reconnectTimer = null; }
-  WA.connGen++;
-  const prev = WA.sock;
-  WA.sock = null;
-  WA.connected = false;
-  WA.connecting = false;
-  if (prev) {
-    try { prev.ev.removeAllListeners(); } catch { }
-    try { prev.end(new Error('restarting')); } catch { }
+async function startWhatsApp(forceFreshAuth = false) {
+  if (WA.connected && !forceFreshAuth) return;
+  if (WA.connecting && !forceFreshAuth) {
+    // Do NOT kill an active QR wait or handshake unless genuinely stalled > 90s without QR
+    if (WA.qrRaw || Date.now() - (WA.connectStartedAt || 0) < 90000) return;
   }
-}
-
-async function startWhatsApp() {
-  if (WA.connecting) return;
-  if (WA.reconnectTimer) { clearTimeout(WA.reconnectTimer); WA.reconnectTimer = null; }
-  const gen = ++WA.connGen;
+  const myGen = ++WA.gen;
+  if (WA.sock) {
+    try { WA.sock.ev?.removeAllListeners?.(); } catch { }
+    try { WA.sock.end?.(); } catch { }
+    WA.sock = null;
+  }
   WA.connecting = true;
-  WA.connected = false;
-  WA.qrRaw = '';
-  WA.qrDataUrl = '';
-  WA.lastErr = '';
-
+  WA.connectStartedAt = Date.now();
   try {
-    const auth = await useSupabaseAuthState();
-    if (gen !== WA.connGen) return;
+    // Reuse in-memory auth state across reconnects so a Supabase hiccup can NEVER wipe the session!
+    if (!WA.auth || forceFreshAuth) {
+      WA.auth = await useSupabaseAuthState();
+    }
+    const auth = WA.auth;
+    WA.clearAuth = async () => {
+      WA.auth = null;
+      if (auth.clearAll) {
+        await auth.clearAll();
+      } else {
+        const dir = path.join(process.cwd(), 'wa-session');
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    };
 
-    WA.clearAuth = auth.clearAll;
-    WA.flushAuth = auth.flushPending;
+    let version;
+    try {
+      const v = await fetchLatestBaileysVersion();
+      version = v.version;
+    } catch { }
 
-    const version = await resolveWaVersion();
-    if (gen !== WA.connGen) return;
+    if (myGen !== WA.gen) return;
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
-      auth: {
-        creds: auth.state.creds,
-        keys: makeCacheableSignalKeyStore(auth.state.keys, logger)
-      },
+      auth: auth.state,
       logger,
-      browser: Browsers?.ubuntu ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '20.0.04'],
+      printQRInTerminal: false,
+      browser: ['BioPlatform', 'Chrome', '13.7'],
       markOnlineOnConnect: false,
       syncFullHistory: false,
-      connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
-      keepAliveIntervalMs: 25000
+      connectTimeoutMs: 45000,
+      keepAliveIntervalMs: 25000,
+      retryRequestDelayMs: 1500
     });
     WA.sock = sock;
-    console.log(`WA_STARTING version=${WA.waVersion || 'bundled'} registered=${!!auth.state.creds?.registered}`);
 
-    sock.ev.on('creds.update', async () => {
-      if (gen !== WA.connGen) return;
-      await auth.saveCreds();
-    });
-
+    sock.ev.on('creds.update', auth.saveCreds);
     sock.ev.on('connection.update', async (upd) => {
-      if (gen !== WA.connGen) return;
+      if (myGen !== WA.gen) return; // Ignore stale events from replaced sockets!
       const { connection, lastDisconnect, qr } = upd;
       if (qr) {
         WA.qrRaw = qr;
         WA.connected = false;
         WA.connecting = false;
-        WA.retryCount = 0;
         try {
-          WA.qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 3 });
+          WA.qrDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
         } catch { WA.qrDataUrl = ''; }
       }
       if (connection === 'open') {
         WA.connected = true;
         WA.connecting = false;
-        WA.retryCount = 0;
+        WA.lastOpenAt = Date.now();
         WA.qrRaw = '';
         WA.qrDataUrl = '';
-        WA.pairingCode = '';
         WA.lastErr = '';
         const meId = sock.user?.id || '';
         WA.phone = meId.split(':')[0].split('@')[0];
@@ -430,87 +387,32 @@ async function startWhatsApp() {
       } else if (connection === 'close') {
         WA.connected = false;
         WA.connecting = false;
-        WA.qrRaw = '';
-        WA.qrDataUrl = '';
-        const errObj = lastDisconnect?.error;
-        const code = errObj?.output?.statusCode || errObj?.statusCode || 0;
+        const code = lastDisconnect?.error?.output?.statusCode;
         WA.lastErr = `disconnected_${code || 'unknown'}`;
-        console.warn(`WA_CLOSED code=${code} msg=${errObj?.message || ''}`);
-
-        // Always flush pending Supabase auth writes before reconnecting (crucial for 515 after QR/pairing!)
-        if (WA.flushAuth) await WA.flushAuth();
-        if (gen !== WA.connGen) return;
-
-        if (code === DisconnectReason.restartRequired || code === 515) {
-          WA.retryCount = 0;
-          scheduleReconnect(1000);
-        } else if (
-          code === DisconnectReason.loggedOut ||
-          code === 401 ||
-          code === 405 ||
-          code === DisconnectReason.badSession ||
-          code === 500
-        ) {
+        WA.reconnects++;
+        console.log(`WA_CLOSED code=${code || 'unknown'} reconnects=${WA.reconnects}`);
+        if (code === DisconnectReason.loggedOut) {
+          // Only clear stored creds on explicit loggedOut (401)
           WA.phone = '';
-          WA.pairingCode = '';
+          WA.qrRaw = '';
+          WA.qrDataUrl = '';
           if (WA.clearAuth) await WA.clearAuth();
-          WA.retryCount = 0;
-          scheduleReconnect(2500);
-        } else if (code === DisconnectReason.timedOut || code === 408) {
-          scheduleReconnect(2000);
+          scheduleReconnect(3000);
+        } else if (code === 440) {
+          // Conflict (another instance or rapid reconnect) — wait slightly longer before single clean reconnect
+          scheduleReconnect(10000);
         } else {
-          WA.retryCount = Math.min(WA.retryCount + 1, 5);
-          const delay = Math.min(3000 * Math.pow(2, WA.retryCount - 1), 20000);
-          scheduleReconnect(delay);
+          scheduleReconnect(4000);
         }
       }
     });
   } catch (e) {
-    if (gen !== WA.connGen) return;
+    if (myGen !== WA.gen) return;
     WA.connecting = false;
     WA.lastErr = String(e?.message || e);
     logger.error({ err: WA.lastErr }, 'startWhatsApp error');
     scheduleReconnect(8000);
   }
-}
-
-function phoneToPairingDigits(raw) {
-  let d = String(raw || '').replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/\D/g, '');
-  if (d.startsWith('00')) d = d.slice(2);
-  if (d.startsWith('01') && d.length === 11) d = '20' + d.slice(1);
-  else if (d.startsWith('1') && d.length === 10) d = '20' + d;
-  if (d.length < 10 || d.length > 15) return '';
-  return d;
-}
-
-async function requestPhonePairingCode(rawPhone) {
-  const digits = phoneToPairingDigits(rawPhone);
-  if (!digits) throw new Error('invalid_phone');
-  if (WA.connected) throw new Error('already_connected');
-
-  // Start from a clean unregistered session so pairing code never collides with stale creds
-  closeCurrentSocket();
-  WA.qrRaw = '';
-  WA.qrDataUrl = '';
-  WA.pairingCode = '';
-  if (WA.clearAuth) await WA.clearAuth();
-  await startWhatsApp();
-
-  // Wait up to 12 seconds for the socket to initialize and emit its first handshake/QR
-  const deadline = Date.now() + 12000;
-  while (Date.now() < deadline) {
-    if (WA.connected) throw new Error('already_connected');
-    if (WA.sock && (WA.qrRaw || !WA.connecting)) break;
-    await sleep(300);
-  }
-  if (!WA.sock) throw new Error('wa_socket_not_ready');
-  await sleep(600);
-
-  const rawCode = await WA.sock.requestPairingCode(digits);
-  const formatted = String(rawCode || '').replace(/[^A-Za-z0-9]/g, '').match(/.{1,4}/g)?.join('-') || String(rawCode || '');
-  WA.pairingCode = formatted;
-  console.log(`WA_PAIRING_CODE_ISSUED phone=+${digits}`);
-  return { code: formatted, phone: digits };
 }
 
 function enqueueMessage({ jid, text, priority = 1 }) {
@@ -652,32 +554,49 @@ export async function handleRequest(req, res) {
   const u = new URL(req.url || '/', `http://localhost:${PORT}`);
   const p = u.pathname;
 
-  // Public Health Check (for free UptimeRobot / Cron-job.org 24/7 ping — supports both GET & HEAD!)
-  if ((req.method === 'GET' || req.method === 'HEAD') && p === '/health') {
-    if (!WA.sock && !WA.connecting && !WA.reconnectTimer) startWhatsApp();
+  // Public Health Check (supports BOTH GET and HEAD for UptimeRobot / Cron-job.org / Supabase pg_cron!)
+  if ((req.method === 'GET' || req.method === 'HEAD') && (p === '/health' || p === '/ping')) {
+    if (!WA.connected && !WA.qrRaw && (!WA.connecting || Date.now() - (WA.connectStartedAt || 0) > 90000)) {
+      startWhatsApp();
+    }
+    const headers = {
+      ...corsHeaders(req),
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+      Pragma: 'no-cache',
+      Expires: '0'
+    };
     if (req.method === 'HEAD') {
-      res.writeHead(200, { ...corsHeaders(req), 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(200, headers);
       res.end();
       return;
     }
-    return sendJson(req, res, {
+    res.writeHead(200, headers);
+    res.end(JSON.stringify({
       ok: true,
-      v: '13.6',
+      v: '13.7',
       connected: WA.connected,
+      connecting: WA.connecting,
+      hasQr: !!WA.qrRaw,
       phone: WA.phone ? maskPhone(WA.phone) : '',
-      hasQr: !WA.connected && !!WA.qrDataUrl,
-      waVersion: WA.waVersion,
-      lastErr: WA.lastErr,
       queue: WA.queue.length,
       sentToday: WA.sentToday,
-      sbConfigured: !!SB_SRV
-    });
+      reconnects: WA.reconnects,
+      uptimeMin: Math.round((Date.now() - WA.bootAt) / 60000),
+      lastErr: WA.lastErr,
+      sbConfigured: !!SB_SRV,
+      ts: Date.now()
+    }));
+    return;
   }
 
-  // Friendly Status Landing Page (supports both GET & HEAD!)
+  // Friendly Status Landing Page (also accepts HEAD)
   if ((req.method === 'GET' || req.method === 'HEAD') && p === '/') {
+    if (!WA.connected && !WA.qrRaw && (!WA.connecting || Date.now() - (WA.connectStartedAt || 0) > 90000)) {
+      startWhatsApp();
+    }
     if (req.method === 'HEAD') {
-      res.writeHead(200, { ...corsHeaders(req), 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { ...corsHeaders(req), 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end();
       return;
     }
@@ -686,7 +605,7 @@ export async function handleRequest(req, res) {
     .card{background:#fff;border:1px solid #e2e8f0;border-radius:20px;padding:24px;max-width:440px;width:100%;text-align:center;box-shadow:0 12px 32px rgba(15,23,42,.08)}
     .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:${WA.connected ? '#16a34a' : '#d97706'};margin-inline-end:6px}
     h1{margin:0 0 8px;color:#b40024;font-size:21px}p{color:#475569;font-size:14px;line-height:1.7}code{background:#f1f5f9;padding:2px 7px;border-radius:6px}</style></head>
-    <body><div class="card"><h1>🧬 سيرفر واتساب المنصة (v13.6)</h1>
+    <body><div class="card"><h1>🧬 سيرفر واتساب المنصة (v12.9)</h1>
     <p><span class="dot"></span><b>${WA.connected ? `متصل بواتساب (${maskPhone(WA.phone)})` : 'في انتظار ربط QR من لوحة تحكم المنصة'}</b></p>
     <p>الطابور الحالي: <b>${WA.queue.length}</b> رسالة · المرسل اليوم: <b>${WA.sentToday}</b></p>
     <p>لربط رقم الواتساب أو إرسال الرسائل، افتح <b>🎛️ تحكم المنصة</b> في <a href="${SITE_URL}">${SITE_URL}</a> والصق رابط السيرفر ده.</p></div></body></html>`;
@@ -709,14 +628,12 @@ export async function handleRequest(req, res) {
       if (caller.role !== 'teacher') return sendJson(req, res, { error: 'teacher_only' }, 403);
 
       if (p === '/api/wa/status') {
-        if (!WA.sock && !WA.connecting && !WA.reconnectTimer) startWhatsApp();
+        if (!WA.sock && !WA.connecting) startWhatsApp();
         return sendJson(req, res, {
           ok: true,
           connected: WA.connected,
           phone: WA.phone,
           qrDataUrl: WA.connected ? '' : WA.qrDataUrl,
-          pairingCode: WA.connected ? '' : WA.pairingCode,
-          waVersion: WA.waVersion,
           queue: WA.queue.length,
           sentToday: WA.sentToday,
           lastErr: WA.lastErr,
@@ -724,24 +641,28 @@ export async function handleRequest(req, res) {
         });
       }
 
-      if (p === '/api/wa/pair') {
-        const resPair = await requestPhonePairingCode(body.phone);
-        return sendJson(req, res, { ok: true, code: resPair.code, phone: resPair.phone });
+      if (p === '/api/wa/reconnect') {
+        WA.connected = false; WA.connecting = false; WA.qrRaw = ''; WA.qrDataUrl = '';
+        scheduleReconnect(250);
+        return sendJson(req, res, { ok: true });
       }
 
-      if (p === '/api/wa/reconnect') {
-        closeCurrentSocket();
-        WA.qrRaw = ''; WA.qrDataUrl = ''; WA.pairingCode = '';
-        scheduleReconnect(300);
-        return sendJson(req, res, { ok: true });
+      if (p === '/api/wa/pair') {
+        const rawPh = normalizePhoneLocal(body.phone);
+        const intl = rawPh.startsWith('01') && rawPh.length === 11 ? '20' + rawPh.slice(1) : rawPh;
+        if (!intl || intl.length < 10) return sendJson(req, res, { ok: false, error: 'invalid_phone' }, 400);
+        if (!WA.sock) await startWhatsApp();
+        if (!WA.sock?.requestPairingCode) return sendJson(req, res, { ok: false, error: 'pairing_not_supported' }, 400);
+        const code = await WA.sock.requestPairingCode(intl);
+        return sendJson(req, res, { ok: true, pairingCode: code });
       }
 
       if (p === '/api/wa/logout') {
         try { await WA.sock?.logout?.(); } catch { }
-        closeCurrentSocket();
-        WA.phone = ''; WA.qrRaw = ''; WA.qrDataUrl = ''; WA.pairingCode = '';
+        WA.connected = false; WA.connecting = false; WA.phone = ''; WA.qrRaw = ''; WA.qrDataUrl = '';
         if (WA.clearAuth) await WA.clearAuth();
-        scheduleReconnect(1000);
+        WA.auth = null;
+        setTimeout(() => startWhatsApp(true), 1200);
         return sendJson(req, res, { ok: true });
       }
 
@@ -881,12 +802,11 @@ if (process.env.WA_TEST_MODE !== '1') {
   srv.listen(PORT, '0.0.0.0', () => {
     console.log(`BIO_WA_SERVER_LISTENING=:${PORT} sbAdmin=${!!SB_SRV}`);
     startWhatsApp();
-    // Watchdog: ensure WhatsApp socket recovers automatically if idle/disconnected
+    // Watchdog: every 2 minutes ensure Baileys socket didn't silently stall (never interrupt an active QR or connected socket!)
     setInterval(() => {
-      if (!WA.connected && !WA.connecting && !WA.reconnectTimer && !WA.qrDataUrl) {
-        console.warn('WA_WATCHDOG_RESTART');
+      if (!WA.connected && !WA.qrRaw && (!WA.connecting || Date.now() - (WA.connectStartedAt || 0) > 90000)) {
         startWhatsApp();
       }
-    }, 120000);
+    }, 120000).unref();
   });
 }
